@@ -576,7 +576,7 @@ def process(speech, file_num, verbose=False):
 
             if len(speech_timestamps) == 0:
                 # Speech not detected, skip the algorithm
-                success[k] = 0
+                success[k] = 1.0 / 6.0  # random guessing among the six word choices would average to a score of 1.0/6.0
 
                 if verbose == True:
                     msg = f"In clip #{k}, speech not detected"
