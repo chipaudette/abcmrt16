@@ -481,7 +481,7 @@ def load_templates():
         _loader.load_templates()
 
 
-def process(speech, file_num, verbose=False):
+def process(speech, file_num, verbose=False,num_AI_bands=16):
     """
     Estimate MRT speech intelligibility.
 
@@ -630,7 +630,7 @@ def process(speech, file_num, verbose=False):
                 SAC = np.flip(C, axis=0)
 
                 # For each of the 6 word options, sort the 21 AI band correlations from largest to smallest
-                SAC = SAC[0:16, :]
+                SAC = SAC[0:num_AI_bands, :]
 
                 # Consider only the 16 largest correlations for each word
                 loc = np.nanargmax(SAC, axis=1)
