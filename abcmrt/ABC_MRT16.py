@@ -5,6 +5,7 @@ import os.path
 import scipy.signal
 import pkgutil
 import re
+import copy
 
 from silero_vad import load_silero_vad, get_speech_timestamps
 from warnings import warn
@@ -86,7 +87,7 @@ import scipy.io as sio
 
 """
 
-__all__ = ["process", "file2number", "guess_correction", "fs", "file_order", "number2file", "load_templates"]
+__all__ = ["process", "file2number", "guess_correction", "fs", "file_order", "number2file", "load_templates", "find_speech_timestamps"]
 
 """
 sample rate that ABC_MRT uses for audio
@@ -480,8 +481,56 @@ def load_templates():
     if not _loader.loaded:
         _loader.load_templates()
 
+def _format_speech(speech):
+    """
+    Assumes a sample rate of 48000 and pads speech to minimum length if necessary.
+    """
+    # Handle single audio file case
+    # Wrap single speech vector in a list
+    if not isinstance(speech, list): speech = [speech]
 
-def process(speech, file_num, verbose=False,num_AI_bands=16):
+    # Pad speech to minimum length
+    speech = [_padSpeech(s) for s in speech]
+
+    return speech
+
+
+def find_speech_timestamps(speech):
+    """
+    Assumes a sample rate of 48000 and pads speech to minimum length if necessary.
+    """
+    speech = _format_speech(speech)
+    #print("ABC_MRT16: find_speech_timestamps:", f'{len(speech)=}')
+    
+
+    # Loop through each speech vector and compute intelligibility
+    all_speech_timestamps = []
+    for k in range(len(speech)):
+        #print("ABC_MRT16: find_speech_timestamps:", f'{np.size(speech[k])=}, {(np.size(speech[k]) != 0)=}')
+        speech_timestamp = []
+        #
+        # Check for empty speech vector
+        if np.size(speech[k]) != 0:
+            # Use the new speech detection: Silero VAD (Voice Activity Detection).
+            # Returns an empty list if there's no speech detected, and
+            # a list containing the start/end of speech if detected.
+            
+            # Resample Silero to 16000 using scipy.signal.resample
+            silero_dat = scipy.signal.resample(speech[k], int(len(speech[k]) * 16000 / fs))
+
+            # Create our Silero instance and run speech detection or VAD
+            model = load_silero_vad()
+            speech_timestamp = get_speech_timestamps(
+                silero_dat,
+                model,
+                return_seconds=True
+            )
+        #
+        all_speech_timestamps.append(speech_timestamp)
+    #
+    return all_speech_timestamps
+
+def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timestamps=None, given_shift_per_template=None):
     """
     Estimate MRT speech intelligibility.
 
@@ -534,114 +583,128 @@ def process(speech, file_num, verbose=False,num_AI_bands=16):
     >>>abcmrt.process(noisy_audio,file_num)
     This should give values less than 1
     """
-    
+    #
+    # Make sure speech is a list of wav vectors and that they all have a certain minimum length
+    speech = _format_speech(speech)
+    #
+    # find speech timestamps
+    if type(all_speech_timestamps) == type(None):
+        all_speech_timestamps = find_speech_timestamps(speech)
+    #else:
+    #    print("ABC-MRT16: process: Using given speech timestamps, skipping speech detection.")
+    #
     # make sure templates are loaded
     load_templates()
+    #
     # Handle single audio file case
     # Wrap single speech vector in a list
     if not isinstance(speech, list):
         speech = [speech]
-        success = np.zeros(len(speech))
-
+    #
     # Wrap single file_num scalar in a list
     if not isinstance(file_num, list):
         file_num = [file_num]
-
+    #
+    # Wrap single instance of all_speech_timestamps in a list
+    if not isinstance(all_speech_timestamps, list):
+        all_speech_timestamps = [all_speech_timestamps]
+    #
+    #initialize
     success = np.zeros(len(speech))
-
-    # Pad speech to minimum length
-    speech = [_padSpeech(s) for s in speech]
-
+    all_shift_per_template=[]; 
+    for k in range(len(speech)): all_shift_per_template.append(np.zeros(6).astype(int)); #initialize
+    #
+    # Loop through each speech vector and compute intelligibility
     for k in range(len(speech)):
+        shift_per_template = np.zeros(6).astype(int) # initialize
+        #
         # Check for empty speech vector
         if np.size(speech[k]) == 0 or math.isnan(file_num[k]):
             success[k] = np.nan
-
         else:
-
-            # Use the new speech detection: Silero VAD (Voice Activity Detection).
-            # Returns an empty list if there's no speech detected, and
-            # a list containing the start/end of speech if detected.
-            
-            # Resample Silero to 16000 using scipy.signal.resample
-            silero_dat = scipy.signal.resample(speech[k], int(len(speech[k]) * 16000 / fs))
-
-            # Create our Silero instance and run speech detection or VAD
-            model = load_silero_vad()
-            speech_timestamps = get_speech_timestamps(
-                silero_dat,
-                model,
-                return_seconds=True
-            )
-
+            # Get the pre-computed time stamps
+            speech_timestamps = all_speech_timestamps[k]
+            #
+            # Was there a timestamp specified?
             if len(speech_timestamps) == 0:
                 # Speech not detected, skip the algorithm
                 success[k] = 1.0 / 6.0  # random guessing among the six word choices would average to a score of 1.0/6.0
-
+                #
                 if verbose == True:
                     msg = f"In clip #{k}, speech not detected"
                     warn(msg)
-
+                #
             else:
                 # We have detected speech (non-empty list), run algorithm
                 if verbose == True:
                     msg = f"Working on clip {k} of {len(speech)}"
                     print(msg, "\n")
-
+                #
                 C = np.zeros((215, 6))
-
+                #
                 # Create a time-frequency (TF) representation and apply Stevens' Law
                 X = np.abs(_T_to_TF(speech[k])) ** 0.6
-
+                #
                 # correct_word is a pointer that indicates which of the 6 words in the list was spoken in the .wav file
                 # This is known in advance from file_num
                 # As file_num runs from 1 to 1200, correct word runs from 1 to 6, 200 times
                 correct_word = (file_num[k] - 1) % 6
-
+                #
                 # first_word is a pointer to first of the six words in the list associated with the present speech file
                 # As file_num runs from 1 to 1200, first_word is 1 1 1 1 1 1 7 7 7 7 7 7 ...1195 1195 1195 1195 1195 1195
                 first_word = 6 * (math.floor((file_num[k] - 1) / 6) + 1) - 5
-
+                #
                 # Compare the computed TF representation for the input .wav file with the TF templates for the 6 candidate words
                 for word in range(6):
                     # Find number of columns (time samples) in template
                     ncols = _loader.templates[0, (first_word - 1 + word)].shape[1]
-
-                    # Perform a correlation using a group of rows to find best time alignment between X and template
-                    shift = _group_corr(
-                        X[_ALIGN_BINS, :], _loader.templates[0, (first_word - 1 + word)][_ALIGN_BINS, :]
-                    )
-
+                    #
+                    if (type(given_shift_per_template) != type(None)):
+                        shift = copy.copy(given_shift_per_template[k][word])
+                    else:
+                        # Perform a correlation using a group of rows to find best time alignment between X and template
+                        shift = _group_corr(
+                            X[_ALIGN_BINS, :], _loader.templates[0, (first_word - 1 + word)][_ALIGN_BINS, :]
+                        )
+                    #
+                    shift_per_template[word] = shift
+                    #
                     # Extract and normalize the best aligned portion of X
                     temp = X[:, (shift + 1) : (shift + ncols + 1)]
                     XX = _TFnorm(temp)
-
+                    #
                     # Find the correlation between XX and template, one result per FFT bin
                     C[:, word] = np.sum(np.multiply(XX, _loader.templates[0, (first_word - 1 + word)]), axis=1)
-
+                #
+                #
                 binsPerBand_tiled = binsPerBand
                 binsPerBand_tiled = np.matlib.repmat(binsPerBand_tiled, 1, 6)
-
+                #
                 # Aggregate correlation values across each AI band
                 C = np.true_divide((AI @ C), binsPerBand_tiled)
                 C = np.maximum(C, 0)  # clamp
                 C = np.sort(C, axis=0)
-
+                #
                 SAC = np.flip(C, axis=0)
-
+                #
                 # For each of the 6 word options, sort the 21 AI band correlations from largest to smallest
                 SAC = SAC[0:num_AI_bands, :]
-
+                #
                 # Consider only the 16 largest correlations for each word
                 loc = np.nanargmax(SAC, axis=1)
-
+                #
                 # Find which word has largest correlation in each of these 16 cases
                 success[k] = np.mean(loc == correct_word)
-
+            #
+        #
+        all_shift_per_template[k]=copy.copy(shift_per_template)
+    #
     # Average over files and correct for guessing
     phi_hat = guess_correction(np.mean(success))
-
-    return phi_hat, success
+    #
+    word_timing = {'all_speech_timestamps':all_speech_timestamps, 'all_shift_per_template':all_shift_per_template}
+    #
+    return phi_hat, success, word_timing
 
 
 def _padSpeech(s):
