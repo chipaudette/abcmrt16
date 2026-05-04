@@ -103,6 +103,7 @@ class TemplateLoader:
     def __init__(self):
         self.loaded = False
         self.templates = None
+        self.templates = None
 
     def load_templates(self):
         """
@@ -125,11 +126,23 @@ class TemplateLoader:
 
         # Read templates file and make a file like object to pass to loadmat
         stream = io.BytesIO(pkgutil.get_data(__name__, "templates/ABC_MRT_FB_templates.mat"))
-
         TFtemplatesFB = sio.loadmat(stream)
         TFtemplatesFB = TFtemplatesFB["TFtemplatesFB"]
 
+        # compute the dB version, mean-over-time removed
+        TFtemplatesFB_dB = []
+        for I in range(TFtemplatesFB.shape[1]):
+            TFtemplatesFB_dB.append(10.0*np.log10(TFtemplatesFB[0,I]))
+        TFtemplatesFB_dB
+
+        # Read the flag for start-vs-end ( 1 = test for start of word; 2 = test for end of word)
+        stream2 = io.BytesIO(pkgutil.get_data(__name__, "templates/ABC_MRT_test_start_word_or_end_word.csv"))
+        flag_start_vs_end = np.loadtxt(stream2, delimiter=',', skiprows=1) #should be 50 rows, 2 columns
+        flag_start_vs_end = flag_start_vs_end[:,1] #discard first column
+
+        # save the data to data members of the class
         self.templates = TFtemplatesFB
+        self.flag_start_vs_end = flag_start_vs_end
         self.loaded = True
 
 
@@ -530,7 +543,7 @@ def find_speech_timestamps(speech):
     #
     return all_speech_timestamps
 
-def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timestamps=None, given_shift_per_template=None):
+def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timestamps=None, given_shift_per_template=None, use_whole_word = True):
     """
     Estimate MRT speech intelligibility.
 
@@ -583,6 +596,8 @@ def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timesta
     >>>abcmrt.process(noisy_audio,file_num)
     This should give values less than 1
     """
+    #
+    use_difference_not_correlation = False  # False is original ABC-MRT16
     #
     # Make sure speech is a list of wav vectors and that they all have a certain minimum length
     speech = _format_speech(speech)
@@ -657,7 +672,8 @@ def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timesta
                 # Compare the computed TF representation for the input .wav file with the TF templates for the 6 candidate words
                 for word in range(6):
                     # Find number of columns (time samples) in template
-                    ncols = _loader.templates[0, (first_word - 1 + word)].shape[1]
+                    template_col = (first_word - 1 + word)
+                    ncols = _loader.templates[0, template_col].shape[1]
                     #
                     if (type(given_shift_per_template) != type(None)):
                         shift = copy.copy(given_shift_per_template[k][word])
@@ -674,26 +690,74 @@ def process(speech, file_num, verbose=False, num_AI_bands=16, all_speech_timesta
                     XX = _TFnorm(temp)
                     #
                     # Find the correlation between XX and template, one result per FFT bin
-                    C[:, word] = np.sum(np.multiply(XX, _loader.templates[0, (first_word - 1 + word)]), axis=1)
+                    true_template_for_this_word = _loader.templates[0, (first_word - 1 + word)]
+                    n_time = true_template_for_this_word.shape[1]
+                    if use_whole_word:
+                        #original
+                        #print("ABC_MRT16: Using whole word")
+                        if (use_difference_not_correlation == False):
+                            C[:, word] = np.sum(np.multiply(XX, true_template_for_this_word), axis=1)
+                        else:
+                            C[:, word] = np.sum(np.abs(true_template_for_this_word - XX), axis=1)
+                        #
+                    else:
+                        #test just the start or end of word, as appropriate for which is being tested
+                        box_id = int(np.floor(template_col / 6))
+                        if _loader.flag_start_vs_end[box_id] == 1:
+                            #testing the start of the word, so only evaluate this part of the matrix
+                            #print("ABC_MRT16: Using start of word: box", box_id)
+                            cut_index = int(np.round(0.5*n_time))
+                            inds = range(0,cut_index)
+                        elif _loader.flag_start_vs_end[box_id] == 2:
+                            #print("ABC_MRT16: Using end of word: box", box_id)
+                            #testing the end of the word, so only evaluate this part of the matrix
+                            cut_index = n_time - int(np.round(0.5*n_time))
+                            inds = range(cut_index,n_time)
+                        #
+                        # only include the time indices that we're evaluating
+                        
+                        if (use_difference_not_correlation == False):
+                            #ABC-MRT16 original
+                            C[:, word] = np.sum(np.multiply(XX[:,inds], true_template_for_this_word[:,inds]), axis=1)
+                        else:
+                            C[:, word] = np.sum(np.abs(true_template_for_this_word[:,inds] - XX[:,inds]), axis=1)
+                        #
+                    #   
                 #
                 #
                 binsPerBand_tiled = binsPerBand
                 binsPerBand_tiled = np.matlib.repmat(binsPerBand_tiled, 1, 6)
                 #
-                # Aggregate correlation values across each AI band
-                C = np.true_divide((AI @ C), binsPerBand_tiled)
-                C = np.maximum(C, 0)  # clamp
-                C = np.sort(C, axis=0)
+                if use_difference_not_correlation == False:
+                    # ABC-MRT16 Original...largest correlation value is best
+                    #
+                    # Aggregate correlation values across each AI band
+                    C = np.true_divide((AI @ C), binsPerBand_tiled)
+                    C = np.maximum(C, 0)  # clamp
+                    C = np.sort(C, axis=0) #sorts smallest to largest correction
+                    #
+                    SAC = np.flip(C, axis=0) #put largest first
+                    #
+                    # For each of the 6 word options, of the 21 AI band correlations, keep the best 16
+                    SAC = SAC[0:num_AI_bands, :]
+                    #
+                    # Find the best match (ie, maximum correlation) from the six words
+                    loc = np.nanargmax(SAC, axis=1)
+                else:
+                    # Modified...smallest difference value is best
+                    #
+                    # Aggregate difference values across each AI band
+                    C = np.true_divide((AI @ C), binsPerBand_tiled)
+                    C = np.maximum(C, 0)  # clamp
+                    C = np.sort(C, axis=0) # sort smallest to largest difference
+                    #
+                    # For each of the 6 word options, of the 21 AI band correlations, keep the best 16
+                    SAC = C[0:num_AI_bands, :]
+                    #
+                    # Find the best match (ie, minimum difference) from the six words
+                    loc = np.nanargmin(SAC, axis=1)
                 #
-                SAC = np.flip(C, axis=0)
-                #
-                # For each of the 6 word options, sort the 21 AI band correlations from largest to smallest
-                SAC = SAC[0:num_AI_bands, :]
-                #
-                # Consider only the 16 largest correlations for each word
-                loc = np.nanargmax(SAC, axis=1)
-                #
-                # Find which word has largest correlation in each of these 16 cases
+                # Find the best match from the 6 words
                 success[k] = np.mean(loc == correct_word)
             #
         #
